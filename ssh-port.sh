@@ -4,7 +4,6 @@
 # SSH PORT MANAGER
 #==================
 
-# Color constants
 readonly RED='\033[0;31m'
 readonly GREEN='\033[0;32m'
 readonly YELLOW='\033[1;33m'
@@ -15,14 +14,12 @@ readonly WHITE='\033[1;37m'
 readonly GRAY='\033[0;90m'
 readonly NC='\033[0m'
 
-# Status symbols
 readonly CHECK="✓"
 readonly CROSS="✗"
 readonly WARNING="!"
 readonly INFO="*"
 readonly ARROW="→"
 
-# Global variables
 SSH_CONFIG="/etc/ssh/sshd_config"
 FIREWALL_CMD="ufw"
 BACKUP_CONFIG=""
@@ -37,12 +34,13 @@ CONNECTION_FAILED=false
 FIREWALL_ADDED=()
 FIREWALL_COMMENT=""
 
-#======================
-# VALIDATION FUNCTIONS
-#======================
+#=======================
+# SSH UTILITY FUNCTIONS
+#=======================
 
 get_socket_addresses() {
     local listen addresses
+
     listen=$(systemctl show ssh.socket --property=Listen 2>/dev/null) || return 1
     addresses=$(printf '%s\n' "$listen" | awk '
         { sub(/^Listen=/, "") }
@@ -62,7 +60,8 @@ get_socket_addresses() {
 get_ssh_listeners() {
     local port="$1"
     local listeners addresses main_pid
-    if $SOCKET_ACTIVE; then
+
+    if [ "$SOCKET_ACTIVE" = true ]; then
         systemctl is-active --quiet ssh.socket || return 1
         listeners=$(ss -H -ltnp "sport = :$port" 2>/dev/null) || return 1
         addresses=$(printf '%s\n' "$listeners" | awk '/"(sshd|systemd)"/ {print $4}')
@@ -73,6 +72,7 @@ get_ssh_listeners() {
         listeners=$(ss -H -ltnp 2>/dev/null) || return 1
         addresses=$(printf '%s\n' "$listeners" | awk -v pid="$main_pid" 'index($0, ",pid=" pid ",") {print $4}')
     fi
+
     [ -n "$addresses" ] || return 1
     [ "$(printf '%s\n' "$addresses" | sed -E 's/.*://' | sort -u)" = "$port" ] || return 1
     printf '%s\n' "$addresses" | LC_ALL=C sort -u
@@ -80,6 +80,7 @@ get_ssh_listeners() {
 
 validate_current_listeners() {
     local addresses="$1"
+
     python3 - "$addresses" "$CURRENT_LISTENERS" "$SOCKET_ACTIVE" <<'PY'
 from ipaddress import ip_address
 from pathlib import Path
@@ -114,6 +115,7 @@ PY
 reload_socket_config() {
     local expected_port="$1"
     local socket_addresses expected_addresses
+
     SOCKET_RELOAD_ATTEMPTED=true
     systemctl daemon-reload > /dev/null 2>&1 || return 1
     expected_addresses=$(printf '%s\n' "$CURRENT_SOCKET_ADDRESSES" | sed -E "s/:[0-9]+$/:${expected_port}/")
@@ -126,7 +128,8 @@ reload_socket_config() {
 restart_ssh() {
     local expected_port="${1:-$NEW_SSH_PORT}"
     local expected_addresses listeners
-    if $SOCKET_ACTIVE; then
+
+    if [ "$SOCKET_ACTIVE" = true ]; then
         reload_socket_config "$expected_port" || return 1
         SSH_RESTARTED=true
         systemctl restart ssh.socket ssh.service > /dev/null 2>&1 || return 1
@@ -143,7 +146,7 @@ restart_ssh() {
 }
 
 revert_socket() {
-    if $SOCKET_CHANGED; then
+    if [ "$SOCKET_CHANGED" = true ]; then
         if [ -n "$SOCKET_BACKUP" ]; then
             cmp -s "$SOCKET_BACKUP" "$SOCKET_OVERRIDE" || cp "$SOCKET_BACKUP" "$SOCKET_OVERRIDE"
         else
@@ -152,9 +155,14 @@ revert_socket() {
     fi
 }
 
+#============================
+# FIREWALL UTILITY FUNCTIONS
+#============================
+
 get_firewall_status() {
     local status
-    status=$(LC_ALL=C ${FIREWALL_CMD} status "$@") || return 1
+
+    status=$(LC_ALL=C "$FIREWALL_CMD" status "$@") || return 1
     grep -qx 'Status: active' <<< "$status" || return 1
     printf '%s\n' "$status"
 }
@@ -163,6 +171,7 @@ get_firewall_rule() {
     local status="$1" target="$2" address="$3"
     local action="${4:-ALLOW|DENY|REJECT|LIMIT}"
     local suffix=""
+
     if [ "$address" = "::/0" ]; then
         suffix='[[:space:]]+\(v6\)'
     fi
@@ -171,12 +180,14 @@ get_firewall_rule() {
 
 is_owned_firewall_rule() {
     local rule="$1"
+
     [ -n "$FIREWALL_COMMENT" ] && [[ "${rule%%#*}" != *"(log"* ]] && \
         [[ "${rule#*#}" =~ ^[[:space:]]+"$FIREWALL_COMMENT"[[:space:]]*$ ]]
 }
 
 revert_firewall() {
     local address status rule failed=0
+
     if [ "${#FIREWALL_ADDED[@]}" -gt 0 ]; then
         echo -e "${GRAY}  ${ARROW}${NC} Removing new firewall rule"
     fi
@@ -191,7 +202,7 @@ revert_firewall() {
             failed=1
             continue
         fi
-        if ! ${FIREWALL_CMD} --force delete allow proto tcp from any to "$address" port "${NEW_SSH_PORT}" comment "$FIREWALL_COMMENT" > /dev/null 2>&1; then
+        if ! "$FIREWALL_CMD" --force delete allow proto tcp from any to "$address" port "${NEW_SSH_PORT}" comment "$FIREWALL_COMMENT" > /dev/null 2>&1; then
             failed=1
             continue
         fi
@@ -205,6 +216,7 @@ revert_firewall() {
             fi
         fi
     done
+
     FIREWALL_ADDED=()
     if [ "$failed" -ne 0 ]; then
         echo -e "${RED}${CROSS}${NC} Failed to verify removal of new firewall rules. Check manually!"
@@ -213,11 +225,13 @@ revert_firewall() {
 }
 
 firewall_rule_active() {
+    local table="$1"
     local rules chain=ufw-user-input
-    if [ "$1" = "ip6tables" ]; then
+
+    if [ "$table" = "ip6tables" ]; then
         chain=ufw6-user-input
     fi
-    rules=$("$1" -S "$chain" 2>/dev/null) || return 3
+    rules=$("$table" -S "$chain" 2>/dev/null) || return 3
     echo "$rules" | \
         sed -E 's/ -m comment --comment ("[^"]*"|[^ ]+)//' | \
         awk -v port="$NEW_SSH_PORT" -v chain="$chain" '
@@ -252,18 +266,23 @@ firewall_rule_active() {
         '
 }
 
+#====================
+# ROLLBACK FUNCTIONS
+#====================
+
 revert_changes() {
     local failed=0 listeners
-    if $CONFIG_CHANGED; then
+
+    if [ "$CONFIG_CHANGED" = true ]; then
         echo -e "${GRAY}  ${ARROW}${NC} Restoring original configuration"
         if { cmp -s "$BACKUP_CONFIG" "$SSH_CONFIG" || cp "$BACKUP_CONFIG" "$SSH_CONFIG"; } && revert_socket; then
-            if $SSH_RESTARTED; then
+            if [ "$SSH_RESTARTED" = true ]; then
                 if ! restart_ssh "$CURRENT_PORT"; then
                     echo -e "${RED}${CROSS}${NC} Failed to restart SSH after reverting. Check manually!"
                     failed=1
                 fi
             else
-                if $SOCKET_RELOAD_ATTEMPTED && ! reload_socket_config "$CURRENT_PORT"; then
+                if [ "$SOCKET_RELOAD_ATTEMPTED" = true ] && ! reload_socket_config "$CURRENT_PORT"; then
                     echo -e "${RED}${CROSS}${NC} Failed to reload original SSH socket configuration. Check manually!"
                     failed=1
                 fi
@@ -277,7 +296,9 @@ revert_changes() {
             failed=1
         fi
     fi
+
     if [ "$failed" -ne 0 ]; then
+        echo
         echo -e "${YELLOW}${WARNING}${NC} Firewall rules retained. Restore SSH manually before removing them!"
         return 1
     fi
@@ -287,35 +308,52 @@ revert_changes() {
 
 rollback_on_exit() {
     local status=$?
+
     trap - EXIT
     trap '' HUP INT TERM
-    if [ "$status" -ne 0 ] && { $CONFIG_CHANGED || [ "${#FIREWALL_ADDED[@]}" -gt 0 ]; }; then
-        if revert_changes && $CONFIG_CHANGED; then
-            echo -e "${GREEN}${CHECK}${NC} Reverted to original SSH config"
-        fi
-        if $CONNECTION_FAILED; then
-            echo -e "${YELLOW}${WARNING}${NC} Check your settings."
-        fi
+
+    if [ "$status" -ne 0 ]; then
         echo
+        if [ "$CONFIG_CHANGED" = true ] || [ "${#FIREWALL_ADDED[@]}" -gt 0 ]; then
+            echo -e "${CYAN}${INFO}${NC} Reverting changes..."
+            if revert_changes; then
+                if [ "$CONFIG_CHANGED" = true ]; then
+                    echo -e "${GREEN}${CHECK}${NC} Reverted to original SSH config"
+                else
+                    echo -e "${GREEN}${CHECK}${NC} Firewall rollback completed"
+                fi
+            fi
+            if [ "$CONNECTION_FAILED" = true ]; then
+                echo
+                echo -e "${YELLOW}${WARNING}${NC} Check your settings."
+            fi
+            echo
+        fi
     fi
+
     exit "$status"
 }
 
+#======================
+# VALIDATION FUNCTIONS
+#======================
+
 validate_ssh_config() {
     local effective
+
     echo -e "${GRAY}  ${ARROW}${NC} Validating SSH configuration"
     if sshd -t -f "${SSH_CONFIG}" && effective=$(sshd -T -f "${SSH_CONFIG}") && \
        [ "$(echo "$effective" | awk '$1 == "port" {print $2}' | sort -u)" = "$NEW_SSH_PORT" ] && \
-       { $SOCKET_ACTIVE || [ "$(echo "$effective" | awk '$1 == "listenaddress" {sub(/^.*:/, "", $2); print $2}' | sort -u)" = "$NEW_SSH_PORT" ]; }; then
+       { [ "$SOCKET_ACTIVE" = true ] || [ "$(echo "$effective" | awk '$1 == "listenaddress" {sub(/^.*:/, "", $2); print $2}' | sort -u)" = "$NEW_SSH_PORT" ]; }; then
         return 0
     fi
-    echo -e "${RED}${CROSS}${NC} Invalid or conflicting SSH configuration. Reverting changes..."
+    echo -e "${RED}${CROSS}${NC} Invalid or conflicting SSH configuration."
     return 1
 }
 
-#================
-# MAIN FUNCTIONS
-#================
+#=================
+# INPUT FUNCTIONS
+#=================
 
 get_port_input() {
     echo
@@ -325,6 +363,7 @@ get_port_input() {
 
     echo -ne "${CYAN}Enter new SSH port (default 40000, press Enter to use it): ${NC}"
     if ! read -r NEW_SSH_PORT; then
+        echo
         echo
         echo -e "${RED}${CROSS}${NC} Failed to read SSH port."
         echo
@@ -343,7 +382,13 @@ get_port_input() {
     echo -e "${GREEN}${CHECK}${NC} Port validation successful!"
 }
 
+#========================
+# SYSTEM CHECK FUNCTIONS
+#========================
+
 verify_system() {
+    local effective listeners configured_addresses
+
     echo
     echo -e "${GREEN}System Verification${NC}"
     echo -e "${GREEN}===================${NC}"
@@ -351,17 +396,18 @@ verify_system() {
 
     echo -e "${CYAN}${INFO}${NC} Checking current configuration..."
 
-    local effective listeners configured_addresses
     if systemctl is-active ssh.socket > /dev/null 2>&1; then
         SOCKET_ACTIVE=true
         if ! CURRENT_SOCKET_ADDRESSES=$(get_socket_addresses); then
             echo -e "${RED}${CROSS}${NC} Failed to read SSH socket configuration."
+            echo
             exit 1
         fi
         configured_addresses="$CURRENT_SOCKET_ADDRESSES"
     else
         if ! effective=$(sshd -T -f "${SSH_CONFIG}"); then
             echo -e "${RED}${CROSS}${NC} Failed to read effective SSH configuration."
+            echo
             exit 1
         fi
         configured_addresses=$(printf '%s\n' "$effective" | awk '$1 == "listenaddress" {print $2}')
@@ -370,21 +416,25 @@ verify_system() {
 
     if ! [[ "$CURRENT_PORT" =~ ^[0-9]+$ ]]; then
         echo -e "${RED}${CROSS}${NC} Cannot determine a single current SSH port. Check Include, ListenAddress and ssh.socket settings."
+        echo
         exit 1
     fi
 
     if ! CURRENT_LISTENERS=$(get_ssh_listeners "$CURRENT_PORT"); then
         echo -e "${RED}${CROSS}${NC} SSH is not listening on the configured port ${CURRENT_PORT}. Check the running service."
+        echo
         exit 1
     fi
 
     if [ "$CURRENT_PORT" = "$NEW_SSH_PORT" ]; then
         echo -e "${GREEN}${CHECK}${NC} SSH port ${NEW_SSH_PORT} is already configured. No changes needed."
+        echo
         exit 0
     fi
 
     if ! validate_current_listeners "$configured_addresses"; then
         echo -e "${RED}${CROSS}${NC} SSH listening addresses do not match the current configuration. Check the running service."
+        echo
         exit 1
     fi
 
@@ -393,31 +443,40 @@ verify_system() {
 
     if ! listeners=$(ss -H -ltn "sport = :$NEW_SSH_PORT" 2>/dev/null); then
         echo -e "${RED}${CROSS}${NC} Failed to check if port ${NEW_SSH_PORT} is available."
+        echo
         exit 1
     fi
     if [ -n "$listeners" ]; then
         echo -e "${RED}${CROSS}${NC} Port ${NEW_SSH_PORT} is already in use by another service. Choose a different port."
+        echo
         exit 1
     fi
 
-    if $SOCKET_ACTIVE; then
+    if [ "$SOCKET_ACTIVE" = true ]; then
         if [ ! -d /run/sshd ] && ! mkdir -m 0755 /run/sshd; then
             echo -e "${RED}${CROSS}${NC} Failed to create SSH runtime directory."
+            echo
             exit 1
         fi
         if ! sshd -T -f "${SSH_CONFIG}" > /dev/null; then
             echo -e "${RED}${CROSS}${NC} Failed to read effective SSH configuration."
+            echo
             exit 1
         fi
     fi
 
-    echo -e "${GREEN}${CHECK}${NC} Configuration analysis completed!"
-
-    if ! command -v ${FIREWALL_CMD} &> /dev/null || ! get_firewall_status > /dev/null; then
+    if ! command -v "$FIREWALL_CMD" > /dev/null 2>&1 || ! get_firewall_status > /dev/null; then
         echo -e "${RED}${CROSS}${NC} UFW is not installed or not active. Please install and enable it first."
+        echo
         exit 1
     fi
+
+    echo -e "${GREEN}${CHECK}${NC} Configuration analysis completed!"
 }
+
+#=========================
+# CONFIGURATION FUNCTIONS
+#=========================
 
 create_backup() {
     echo
@@ -426,12 +485,14 @@ create_backup() {
     echo
 
     echo -e "${CYAN}${INFO}${NC} Creating configuration backup..."
-    if $SOCKET_ACTIVE && { [ -L "$SOCKET_OVERRIDE" ] || { [ -e "$SOCKET_OVERRIDE" ] && [ ! -f "$SOCKET_OVERRIDE" ]; }; }; then
+    if [ "$SOCKET_ACTIVE" = true ] && { [ -L "$SOCKET_OVERRIDE" ] || { [ -e "$SOCKET_OVERRIDE" ] && [ ! -f "$SOCKET_OVERRIDE" ]; }; }; then
         echo -e "${RED}${CROSS}${NC} Socket configuration override is not a regular file. Check ${SOCKET_OVERRIDE} manually!"
+        echo
         exit 1
     fi
     if ! BACKUP_CONFIG=$(mktemp "${SSH_CONFIG}.bak.$(date +%F_%T).XXXXXXXX"); then
         echo -e "${RED}${CROSS}${NC} Failed to create configuration backup."
+        echo
         exit 1
     fi
     FIREWALL_COMMENT="SSH ${BACKUP_CONFIG##*.}"
@@ -439,18 +500,24 @@ create_backup() {
     if ! cp "${SSH_CONFIG}" "${BACKUP_CONFIG}" > /dev/null 2>&1; then
         rm -f "$BACKUP_CONFIG"
         echo -e "${RED}${CROSS}${NC} Failed to create configuration backup."
+        echo
         exit 1
     fi
     echo -e "${GREEN}${CHECK}${NC} Configuration backup created successfully"
 
-    if $SOCKET_ACTIVE && [ -f "${SOCKET_OVERRIDE}" ]; then
+    if [ "$SOCKET_ACTIVE" = true ] && [ -f "${SOCKET_OVERRIDE}" ]; then
+        echo
+        echo -e "${CYAN}${INFO}${NC} Creating socket configuration backup..."
         if ! SOCKET_BACKUP=$(mktemp "${SOCKET_OVERRIDE}.bak.$(date +%F_%T).XXXXXXXX"); then
             echo -e "${RED}${CROSS}${NC} Failed to create socket configuration backup."
+            echo
             exit 1
         fi
+        echo -e "${GRAY}  ${ARROW}${NC} Copying configuration to ${BLUE}${SOCKET_BACKUP}${NC}"
         if ! cp "${SOCKET_OVERRIDE}" "${SOCKET_BACKUP}" > /dev/null 2>&1; then
             rm -f "$SOCKET_BACKUP"
             echo -e "${RED}${CROSS}${NC} Failed to create socket configuration backup."
+            echo
             exit 1
         fi
         echo -e "${GREEN}${CHECK}${NC} Socket configuration backup created successfully"
@@ -459,6 +526,7 @@ create_backup() {
 
 update_ssh_config() {
     local socket_addresses
+
     echo
     echo -e "${GREEN}SSH Configuration Update${NC}"
     echo -e "${GREEN}========================${NC}"
@@ -485,7 +553,7 @@ update_ssh_config() {
         fi
     fi
 
-    if $SOCKET_ACTIVE; then
+    if [ "$SOCKET_ACTIVE" = true ]; then
         echo -e "${GRAY}  ${ARROW}${NC} Updating socket activation config"
         if ! mkdir -p "$(dirname "${SOCKET_OVERRIDE}")"; then
             echo -e "${RED}${CROSS}${NC} Failed to update socket activation config."
@@ -507,16 +575,21 @@ update_ssh_config() {
 
     echo -e "${GRAY}  ${ARROW}${NC} Restarting SSH service"
     if ! restart_ssh; then
-        echo -e "${RED}${CROSS}${NC} Failed to restart SSH service. Reverting changes..."
+        echo -e "${RED}${CROSS}${NC} Failed to restart SSH service."
         exit 1
     fi
 
     echo -e "${GREEN}${CHECK}${NC} SSH configuration applied successfully"
 }
 
+#===============================
+# FIREWALL MANAGEMENT FUNCTIONS
+#===============================
+
 configure_firewall() {
     local status ipv6 address table rule_status existing_rule result
-    local addresses=(0.0.0.0/0)
+    local addresses=("0.0.0.0/0")
+
     echo
     echo -e "${GREEN}Firewall Configuration${NC}"
     echo -e "${GREEN}======================${NC}"
@@ -536,8 +609,9 @@ configure_firewall() {
         exit 1
     fi
     if [ -d /proc/sys/net/ipv6 ] && [ "$ipv6" = "yes" ]; then
-        addresses+=(::/0)
+        addresses+=("::/0")
     fi
+
     for address in "${addresses[@]}"; do
         table=iptables
         if [ "$address" = "::/0" ]; then
@@ -552,7 +626,7 @@ configure_firewall() {
         fi
         existing_rule=$(get_firewall_rule "$status" "${NEW_SSH_PORT}/tcp" "$address")
         if [ "$rule_status" -eq 2 ] || get_firewall_rule "$status" "${NEW_SSH_PORT}/tcp" "$address" 'DENY|REJECT|LIMIT' >/dev/null; then
-            echo -e "${RED}${CROSS}${NC} Conflicting firewall rule for port ${NEW_SSH_PORT}. Reverting changes..."
+            echo -e "${RED}${CROSS}${NC} Conflicting firewall rule for port ${NEW_SSH_PORT}."
             exit 1
         fi
         if [ "$rule_status" -ne 0 ] && [ "$rule_status" -ne 1 ]; then
@@ -562,7 +636,7 @@ configure_firewall() {
 
         if [ -z "$existing_rule" ]; then
             FIREWALL_ADDED+=("$address")
-            if ! result=$(LC_ALL=C ${FIREWALL_CMD} allow proto tcp from any to "$address" port "${NEW_SSH_PORT}" comment "$FIREWALL_COMMENT" 2>&1); then
+            if ! result=$(LC_ALL=C "$FIREWALL_CMD" allow proto tcp from any to "$address" port "${NEW_SSH_PORT}" comment "$FIREWALL_COMMENT" 2>&1); then
                 echo -e "${RED}${CROSS}${NC} Failed to add firewall rule for port ${NEW_SSH_PORT}"
                 exit 1
             fi
@@ -575,21 +649,23 @@ configure_firewall() {
                 exit 1
             fi
         fi
+
         firewall_rule_active "$table"
         rule_status=$?
         if [ "$rule_status" -eq 2 ]; then
-            echo -e "${RED}${CROSS}${NC} Conflicting firewall rule for port ${NEW_SSH_PORT}. Reverting changes..."
+            echo -e "${RED}${CROSS}${NC} Conflicting firewall rule for port ${NEW_SSH_PORT}."
             exit 1
         fi
         if [ "$rule_status" -ne 0 ]; then
             echo -e "${GRAY}  ${ARROW}${NC} Rule not in iptables, reloading UFW"
-            if ! ${FIREWALL_CMD} reload > /dev/null 2>&1 || \
+            if ! "$FIREWALL_CMD" reload > /dev/null 2>&1 || \
                ! firewall_rule_active "$table"; then
                 echo -e "${RED}${CROSS}${NC} Failed to add firewall rule for port ${NEW_SSH_PORT}"
                 exit 1
             fi
         fi
     done
+
     if [ "${#FIREWALL_ADDED[@]}" -gt 0 ]; then
         echo -e "${GREEN}${CHECK}${NC} Firewall rule added for port ${NEW_SSH_PORT}"
     else
@@ -600,22 +676,24 @@ configure_firewall() {
 remove_old_firewall_rules() {
     local status address target rule verbose_status profile_pattern profile_rules log_type failed=0 found=false
     local targets=("${CURRENT_PORT}/tcp")
-    local addresses=(0.0.0.0/0 ::/0)
+    local addresses=("0.0.0.0/0" "::/0")
     local args=()
+
     if [ "$CURRENT_PORT" = "22" ]; then
-        targets+=(OpenSSH)
+        targets+=("OpenSSH")
     fi
 
     if ! status=$(get_firewall_status); then
         echo -e "${RED}${CROSS}${NC} Failed to read firewall configuration."
         return 1
     fi
+
     for target in "${targets[@]}"; do
         for address in "${addresses[@]}"; do
             if ! rule=$(get_firewall_rule "$status" "$target" "$address" ALLOW); then
                 continue
             fi
-            if ! $found; then
+            if [ "$found" = false ]; then
                 echo -e "${GRAY}  ${ARROW}${NC} Removing old firewall rule for port ${CURRENT_PORT}"
                 found=true
             fi
@@ -643,7 +721,7 @@ remove_old_firewall_rules() {
             else
                 args+=(proto tcp from any to "$address" port "$CURRENT_PORT")
             fi
-            if ! ${FIREWALL_CMD} "${args[@]}" > /dev/null 2>&1; then
+            if ! "$FIREWALL_CMD" "${args[@]}" > /dev/null 2>&1; then
                 failed=1
             fi
             if ! status=$(get_firewall_status); then
@@ -655,11 +733,12 @@ remove_old_firewall_rules() {
             fi
         done
     done
+
     if [ "$failed" -ne 0 ]; then
         echo -e "${RED}${CROSS}${NC} Failed to remove matching old SSH allow rules. Check manually!"
         return 1
     fi
-    if $found; then
+    if [ "$found" = true ]; then
         echo -e "${GREEN}${CHECK}${NC} Matching unrestricted TCP allow rules removed for old SSH port ${CURRENT_PORT}"
     else
         echo -e "${GRAY}  ${ARROW}${NC} No matching unrestricted TCP allow rule for port ${CURRENT_PORT} found, skipping removal"
@@ -667,35 +746,45 @@ remove_old_firewall_rules() {
     fi
 }
 
+#======================
+# COMPLETION FUNCTIONS
+#======================
+
 test_connection() {
+    local success
+
     echo
     echo -e "${GREEN}Connection Testing${NC}"
     echo -e "${GREEN}==================${NC}"
     echo
 
-    echo -e "${YELLOW}${WARNING}${NC} Please test SSH connection to this server using the new port!"
+    echo -e "${YELLOW}${WARNING}${NC} Action required"
     echo
-    echo -e "${CYAN}Connection Information:${NC}"
-    echo -e "${WHITE}• New SSH port: ${NEW_SSH_PORT}${NC}"
-    echo -e "${WHITE}• Test command: ssh -p ${NEW_SSH_PORT} user@<server-ip>${NC}"
-    echo -e "${WHITE}• Do not close this session until you confirm connectivity!${NC}"
+    echo -e "${CYAN}Please test SSH connection to this server using the new port!${NC}"
+    echo -e "${CYAN}Do not close this session until you confirm connectivity!${NC}"
+    echo
+    echo -e "${WHITE}ssh -p ${NEW_SSH_PORT} user@<server-ip>${NC}"
     echo
 
-    echo -ne "${CYAN}Connection successful? (y/n): ${NC}"
-    local success
+    echo -ne "${YELLOW}Connection successful? (y/n): ${NC}"
+    if ! read -r success; then
+        echo
+        success=""
+    fi
 
-    if read -r success && [[ "$success" =~ ^[Yy]$ ]]; then
+    if [[ "$success" =~ ^[Yy]$ ]]; then
         trap - EXIT HUP INT TERM
         echo
         echo -e "${CYAN}${INFO}${NC} Finalizing configuration..."
         if ! remove_old_firewall_rules; then
+            echo
             echo -e "${YELLOW}${WARNING}${NC} Confirmed SSH port ${NEW_SSH_PORT} remains configured. Check old firewall rules manually!"
             echo
             exit 1
         fi
     else
         echo
-        echo -e "${YELLOW}${WARNING}${NC} Connection failed. Reverting changes..."
+        echo -e "${YELLOW}${WARNING}${NC} Connection failed."
         CONNECTION_FAILED=true
         exit 1
     fi
@@ -719,7 +808,9 @@ show_completion_summary() {
 
 main() {
     if [ "$EUID" -ne 0 ]; then
+        echo
         echo -e "${RED}${CROSS}${NC} This script must be run as root."
+        echo
         exit 1
     fi
 
@@ -730,13 +821,17 @@ main() {
 
     get_port_input
     if ! { exec 9< "${SSH_CONFIG%/*}"; } || ! flock -n 9; then
+        echo
         echo -e "${RED}${CROSS}${NC} Failed to lock SSH configuration. Another operation may be in progress."
+        echo
         exit 1
     fi
     verify_system
     create_backup
+
     trap rollback_on_exit EXIT
-    trap 'echo; echo -e "${YELLOW}${WARNING}${NC} Interrupted. Reverting changes..."; exit 1' HUP INT TERM
+    trap 'echo; echo -e "${YELLOW}${WARNING}${NC} Interrupted."; exit 1' HUP INT TERM
+
     configure_firewall
     update_ssh_config
     test_connection
@@ -744,5 +839,4 @@ main() {
     echo
 }
 
-# Execute main function
 main
