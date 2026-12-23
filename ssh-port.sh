@@ -7,7 +7,6 @@
 readonly RED='\033[0;31m'
 readonly GREEN='\033[0;32m'
 readonly YELLOW='\033[1;33m'
-readonly BLUE='\033[0;34m'
 readonly PURPLE='\033[0;35m'
 readonly CYAN='\033[0;36m'
 readonly WHITE='\033[1;37m'
@@ -338,6 +337,12 @@ rollback_on_exit() {
 # VALIDATION FUNCTIONS
 #======================
 
+validate_port() {
+    local port="$1"
+
+    [[ "$port" =~ ^[0-9]+$ ]] && [ "${#port}" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ]
+}
+
 validate_ssh_config() {
     local effective
 
@@ -361,25 +366,26 @@ get_port_input() {
     echo -e "${GREEN}==========${NC}"
     echo
 
-    echo -ne "${CYAN}Enter new SSH port (default 40000, press Enter to use it): ${NC}"
-    if ! read -r NEW_SSH_PORT; then
-        echo
-        echo
-        echo -e "${RED}${CROSS}${NC} Failed to read SSH port."
-        echo
-        exit 1
-    fi
-    NEW_SSH_PORT=${NEW_SSH_PORT:-40000}
-    NEW_SSH_PORT=${NEW_SSH_PORT#"${NEW_SSH_PORT%%[!0]*}"}
+    while true; do
+        echo -ne "${CYAN}Enter new SSH port (default 40000, press Enter to use it): ${NC}"
+        if ! read -r NEW_SSH_PORT; then
+            echo
+            echo
+            echo -e "${RED}${CROSS}${NC} Failed to read SSH port."
+            echo
+            exit 1
+        fi
+        NEW_SSH_PORT=${NEW_SSH_PORT:-40000}
+        NEW_SSH_PORT=${NEW_SSH_PORT#"${NEW_SSH_PORT%%[!0]*}"}
 
-    if ! [[ "$NEW_SSH_PORT" =~ ^[0-9]+$ ]] || [ "${#NEW_SSH_PORT}" -gt 5 ] || [ "$NEW_SSH_PORT" -lt 1 ] || [ "$NEW_SSH_PORT" -gt 65535 ]; then
+        if validate_port "$NEW_SSH_PORT"; then
+            return 0
+        fi
+
         echo
         echo -e "${RED}${CROSS}${NC} Invalid port number. Please enter a number between 1 and 65535."
         echo
-        exit 1
-    fi
-
-    echo -e "${GREEN}${CHECK}${NC} Port validation successful!"
+    done
 }
 
 #========================
@@ -496,7 +502,7 @@ create_backup() {
         exit 1
     fi
     FIREWALL_COMMENT="SSH ${BACKUP_CONFIG##*.}"
-    echo -e "${GRAY}  ${ARROW}${NC} Copying configuration to ${BLUE}${BACKUP_CONFIG}${NC}"
+    echo -e "${GRAY}  ${ARROW}${NC} Creating backup copy"
     if ! cp "${SSH_CONFIG}" "${BACKUP_CONFIG}" > /dev/null 2>&1; then
         rm -f "$BACKUP_CONFIG"
         echo -e "${RED}${CROSS}${NC} Failed to create configuration backup."
@@ -513,7 +519,7 @@ create_backup() {
             echo
             exit 1
         fi
-        echo -e "${GRAY}  ${ARROW}${NC} Copying configuration to ${BLUE}${SOCKET_BACKUP}${NC}"
+        echo -e "${GRAY}  ${ARROW}${NC} Creating backup copy"
         if ! cp "${SOCKET_OVERRIDE}" "${SOCKET_BACKUP}" > /dev/null 2>&1; then
             rm -f "$SOCKET_BACKUP"
             echo -e "${RED}${CROSS}${NC} Failed to create socket configuration backup."
@@ -793,13 +799,124 @@ test_connection() {
 show_completion_summary() {
     echo
     echo -e "${PURPLE}=========================${NC}"
-    echo -e "${GREEN}${CHECK}${NC} Installation complete!"
+    echo -e "${GREEN}${CHECK}${NC} Configuration complete!"
     echo -e "${PURPLE}=========================${NC}"
     echo
     echo -e "${CYAN}Configuration Summary:${NC}"
     echo -e "${WHITE}• SSH port changed from ${CURRENT_PORT} to ${NEW_SSH_PORT}${NC}"
     echo -e "${WHITE}• Firewall configuration verified${NC}"
     echo -e "${WHITE}• Original config backed up to: ${BACKUP_CONFIG}${NC}"
+}
+
+#====================
+# SCENARIO FUNCTIONS
+#====================
+
+configure_ssh_port() {
+    if ! { exec 9< "${SSH_CONFIG%/*}"; } || ! flock -n 9; then
+        echo
+        echo -e "${RED}${CROSS}${NC} Failed to lock SSH configuration. Another operation may be in progress."
+        echo
+        exit 1
+    fi
+    verify_system
+    create_backup
+
+    trap rollback_on_exit EXIT
+    trap 'echo; echo -e "${YELLOW}${WARNING}${NC} Interrupted."; exit 1' HUP INT TERM
+
+    configure_firewall
+    update_ssh_config
+    test_connection
+    show_completion_summary
+    echo
+}
+
+change_ssh_port() {
+    echo
+    echo -e "${PURPLE}======================${NC}"
+    echo -e "${WHITE}SSH Port Configuration${NC}"
+    echo -e "${PURPLE}======================${NC}"
+
+    get_port_input
+    configure_ssh_port
+}
+
+restore_default_ssh_port() {
+    local confirm
+
+    echo
+    echo -ne "${YELLOW}Restore default SSH port (22)? (y/n): ${NC}"
+    if ! read -r confirm; then
+        echo
+        confirm=""
+    fi
+
+    if ! [[ "$confirm" =~ ^[Yy]$ ]]; then
+        echo
+        echo -e "${YELLOW}${WARNING}${NC} Restoration cancelled"
+        echo
+        return 0
+    fi
+
+    echo
+    echo -e "${PURPLE}====================${NC}"
+    echo -e "${WHITE}SSH Port Restoration${NC}"
+    echo -e "${PURPLE}====================${NC}"
+
+    NEW_SSH_PORT=22
+    configure_ssh_port
+}
+
+#================
+# MENU FUNCTIONS
+#================
+
+show_main_menu() {
+    echo -e "${CYAN}Please select an option:${NC}"
+    echo
+
+    echo -e "${GREEN}1.${NC} Change SSH port"
+    echo -e "${RED}2.${NC} Restore default SSH port (22)"
+    echo -e "${YELLOW}3.${NC} Exit"
+    echo
+}
+
+handle_user_choice() {
+    local choice
+
+    while true; do
+        echo -ne "${CYAN}Enter your choice: ${NC}"
+        if ! read -r choice; then
+            echo
+            echo
+            echo -e "${RED}${CROSS}${NC} Failed to read menu option."
+            echo
+            exit 1
+        fi
+
+        case "$choice" in
+            1)
+                change_ssh_port
+                return $?
+                ;;
+            2)
+                restore_default_ssh_port
+                return $?
+                ;;
+            3)
+                echo
+                echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+                echo
+                return 0
+                ;;
+            *)
+                echo
+                echo -e "${RED}${CROSS}${NC} Invalid option. Please select an option from the menu."
+                echo
+                ;;
+        esac
+    done
 }
 
 #==================
@@ -818,25 +935,10 @@ main() {
     echo -e "${PURPLE}=================${NC}"
     echo -e "${WHITE}SSH PORT MANAGER${NC}"
     echo -e "${PURPLE}=================${NC}"
-
-    get_port_input
-    if ! { exec 9< "${SSH_CONFIG%/*}"; } || ! flock -n 9; then
-        echo
-        echo -e "${RED}${CROSS}${NC} Failed to lock SSH configuration. Another operation may be in progress."
-        echo
-        exit 1
-    fi
-    verify_system
-    create_backup
-
-    trap rollback_on_exit EXIT
-    trap 'echo; echo -e "${YELLOW}${WARNING}${NC} Interrupted."; exit 1' HUP INT TERM
-
-    configure_firewall
-    update_ssh_config
-    test_connection
-    show_completion_summary
     echo
+
+    show_main_menu
+    handle_user_choice
 }
 
 main
